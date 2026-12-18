@@ -41,8 +41,8 @@ class_exists(\Tebex\Webhooks::class);
  * Validate callback authenticity.
  *
  * Every request must carry an X-Signature header that matches the raw request body and the webhook secret, so that
- * only Tebex can report payments. When "Verify Webhook IP" is enabled the request must also come from a Tebex address.
- * Anything else is rejected with 403 before the body is used.
+ * only Tebex can report payments. Unless "Verify Webhook IP" is set to Off, the request must also come from a Tebex
+ * address. Anything else is rejected with 403 before the body is used.
  */
 $json = file_get_contents('php://input');
 $incomingSignature = $_SERVER['HTTP_X_SIGNATURE'] ?? '';
@@ -51,7 +51,7 @@ $remoteAddr = $_SERVER['REMOTE_ADDR'] ?? '';
 $rejection = null;
 if (!_tebexcheckout_isValidWebhookSignature($json, $incomingSignature, (string) $gatewayParams['webhookSecretKey'])) {
     $rejection = "Hash Verification Failure - Check Webhook Secret Key";
-} else if (!empty($gatewayParams['verifyWebhookIp']) && !_tebexcheckout_isTebexWebhookIp($remoteAddr)) {
+} else if (_tebexcheckout_isWebhookIpCheckEnabled($gatewayParams) && !_tebexcheckout_isTebexWebhookIp($remoteAddr)) {
     $rejection = "IP Verification Failure - " . $remoteAddr . " is not a Tebex webhook address";
 }
 

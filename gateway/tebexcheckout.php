@@ -36,7 +36,7 @@ use WHMCS\Database\Capsule;
 
 const TEBEXCHECKOUT_VERSION = "2.1.3";
 
-// Addresses Tebex sends webhooks from, checked only when "Verify Webhook IP" is enabled.
+// Addresses Tebex sends webhooks from, checked unless "Verify Webhook IP" is set to Off.
 const TEBEXCHECKOUT_WEBHOOK_IPS = ["18.209.80.3", "54.87.231.232"];
 
 /**
@@ -59,6 +59,15 @@ function _tebexcheckout_isValidWebhookSignature(string $rawBody, string $signatu
 function _tebexcheckout_isTebexWebhookIp(string $ip): bool
 {
     return in_array($ip, TEBEXCHECKOUT_WEBHOOK_IPS, true);
+}
+
+/**
+ * The webhook IP check is on unless the merchant has explicitly set it to Off, which includes stores upgraded from a
+ * version without the setting.
+ */
+function _tebexcheckout_isWebhookIpCheckEnabled(array $params): bool
+{
+    return ($params['verifyWebhookIp'] ?? 'on') !== 'off';
 }
 
 /**
@@ -150,8 +159,13 @@ function tebexcheckout_config()
         ),
         'verifyWebhookIp' => array(
             'FriendlyName' => 'Verify Webhook IP',
-            'Type' => 'yesno',
-            'Description' => 'Tick to also reject webhooks that do not come from a Tebex IP address (' . implode(', ', TEBEXCHECKOUT_WEBHOOK_IPS) . '). Webhook signatures are always verified. Leave this off if WHMCS is behind Cloudflare or another proxy, unless the proxy passes the visitor\'s IP to PHP as REMOTE_ADDR.',
+            'Type' => 'dropdown',
+            'Options' => array(
+                'on' => 'On (recommended)',
+                'off' => 'Off',
+            ),
+            'Default' => 'on',
+            'Description' => 'Also reject webhooks that do not come from a Tebex IP address (' . implode(', ', TEBEXCHECKOUT_WEBHOOK_IPS) . '). Webhook signatures are always verified. Set this to Off if WHMCS is behind Cloudflare or another proxy, unless the proxy passes the visitor\'s IP to PHP as REMOTE_ADDR: otherwise payments will not be marked paid.',
         ),
         'allowSubscriptions' => array(
             'FriendlyName' => 'Allow Subscriptions',
