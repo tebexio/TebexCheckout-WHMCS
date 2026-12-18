@@ -28,10 +28,38 @@ if (!defined("WHMCS")) {
 require_once __DIR__ . '/tebexcheckout/vendor/autoload.php';
 
 use Tebex\Checkout;
+use Tebex\Plugin\PluginEvent;
 use TebexCheckout\Model\CheckoutItem;
 use TebexCheckout\Model\Package;
 use TebexCheckout\Model\Sale;
 use WHMCS\Database\Capsule;
+
+const TEBEXCHECKOUT_VERSION = "2.1.3";
+
+// Addresses Tebex sends webhooks from, checked only when "Verify Webhook IP" is enabled.
+const TEBEXCHECKOUT_WEBHOOK_IPS = ["18.209.80.3", "54.87.231.232"];
+
+/**
+ * Checks a webhook's X-Signature header against the raw request body.
+ *
+ * Tebex signs the SHA-256 hash of the exact bytes it sends with an HMAC-SHA256 keyed by the webhook secret, so the body
+ * must be hashed as received, never decoded and re-encoded first.
+ */
+function _tebexcheckout_isValidWebhookSignature(string $rawBody, string $signature, string $webhookSecret): bool
+{
+    // with no secret configured anyone could compute a "valid" signature, so never accept one
+    if ($webhookSecret === "" || $signature === "") {
+        return false;
+    }
+
+    $expected = hash_hmac('sha256', hash('sha256', $rawBody), $webhookSecret);
+    return hash_equals($expected, $signature);
+}
+
+function _tebexcheckout_isTebexWebhookIp(string $ip): bool
+{
+    return in_array($ip, TEBEXCHECKOUT_WEBHOOK_IPS, true);
+}
 
 /**
  * WHMCS helper functions
@@ -120,6 +148,11 @@ function tebexcheckout_config()
             'Default' => '',
             'Description' => 'Your webhook secret key used to sign webhook requests sent by us. (get this from https://creator.tebex.io/webhooks/endpoints)',
         ),
+        'verifyWebhookIp' => array(
+            'FriendlyName' => 'Verify Webhook IP',
+            'Type' => 'yesno',
+            'Description' => 'Tick to also reject webhooks that do not come from a Tebex IP address (' . implode(', ', TEBEXCHECKOUT_WEBHOOK_IPS) . '). Webhook signatures are always verified. Leave this off if WHMCS is behind Cloudflare or another proxy, unless the proxy passes the visitor\'s IP to PHP as REMOTE_ADDR.',
+        ),
         'allowSubscriptions' => array(
             'FriendlyName' => 'Allow Subscriptions',
             'Type' => 'yesno',
@@ -206,66 +239,25 @@ function tebexcheckout_link($params)
     $postfields['return_url'] = $returnUrl;
 
     Checkout::setApiKeys($accountId, $apiKey);
-    $basket = Checkout\BasketBuilder::new()
-        ->email($email)
-        ->firstname($firstname)->lastname($lastname)
-        ->country($country)
-        ->returnUrl($returnUrl)->completeUrl($returnUrl)
-        ->custom([ // provided via webhook to mark invoice as paid
-            "invoiceId" => $invoiceId
-        ])->build();
 
-    $checkoutItems = [];
-    $sale = null;
-
-    // Build a list of basket items for checkout based on the items on the invoice.
-    $invoiceItems = localAPI("GetInvoice", ["invoiceid" => $invoiceId])["items"]["item"];
-    $salePrice = 0;
-    foreach ($invoiceItems as $item) {
-        // Look up and add items by type to the basket
-        if ($item["type"] == "Hosting") {
-            $hosting = Capsule::table("tblhosting")->where("id", $item["relid"])->first();
-            $checkoutItems = _addHostingCheckoutItem($item, $hosting, $checkoutItems, $allowSubscriptions);
-        } else if ($item["type"] == "Addon") {
-            $addon = Capsule::table("tblhostingaddons")->where("id", $item["relid"])->first();
-            $checkoutItems = _addAddonCheckoutItem($item, $addon, $checkoutItems, $allowSubscriptions);
-        } else { // all other line items are considered ad hoc and billed directly as a single payment
-            $price = floatval($item["amount"]);
-            $checkoutPackage = Checkout\PackageBuilder::new()
-                ->name($item["description"])
-                ->price($price)
-                ->custom([
-                    "relid" => $item["relid"],
-                ])
-                ->oneTime()
-                ->qty(1)->build();
-
-            // if the price of the line item is negative, we count it towards a sale applied to the basket
-            if ($price < 0) {
-                $salePrice += abs($price);
-                // set price to 0 to propagate the package through, but the sale will apply the discount
-                $checkoutPackage->setPrice(0);
-            }
-
-            $checkoutItem = new CheckoutItem([
-                'package' => $checkoutPackage
-            ]);
-            array_push($checkoutItems, $checkoutItem);
-        }
-    }
-
-    // create the sale if we calculated negative line items
-    if ($salePrice > 0) {
-        $sale = new Sale([
-            "name" => "Discounted Items",
-            "discount_type" => "amount",
-            "amount" => $salePrice,
-        ]);
-    }
+    [$checkoutItems, $sale] = _tebexcheckout_buildCheckoutItems($invoiceId, floatval($amount), $allowSubscriptions);
 
     // Create the basket using a checkout request - the response will contain the payment link to display to the customer
+    $basket = null;
     $checkoutBasket = null;
     try {
+        // building the basket creates it through the Tebex API, so it can fail the same way the checkout request can
+        $basket = Checkout\BasketBuilder::new()
+            ->email($email)
+            ->firstname($firstname)->lastname($lastname)
+            ->country($country)
+            ->returnUrl($returnUrl)->completeUrl($returnUrl)
+            ->custom([ // provided via webhook to mark invoice as paid
+                "invoiceId" => $invoiceId,
+                "amount" => round(floatval($amount), 2), // the balance this basket pays, recorded against the invoice on payment
+                "currency" => $currencyCode,
+            ])->build();
+
         $checkoutBasket = Checkout::checkoutRequest($basket, $checkoutItems, $sale);
         moduleLog("created Tebex basket", [$basket, $checkoutItems], $checkoutBasket);
     } catch (TebexCheckout\ApiException $e) {
@@ -273,11 +265,11 @@ function tebexcheckout_link($params)
 
         $event = new PluginEvent($accountId, "ERROR", "failed creating Tebex basket");
         $event = $event->withMetadata([
-            "request_basket" => $checkoutBasket,
+            "request_basket" => $basket,
             "request_items" => $checkoutItems,
             "response" => $e->getResponseBody()
         ]);
-        $event = $event->withFrameworkVersion($whmcsVersion)->withPluginVersion("2.1.0")->withRuntimeVersion(phpversion());
+        $event = $event->withFrameworkVersion($whmcsVersion)->withPluginVersion(TEBEXCHECKOUT_VERSION)->withRuntimeVersion(phpversion());
         $event->send();
 
         return '<span style="color: red">Error! Failed to create Tebex basket. See module log.</span>';
@@ -371,7 +363,7 @@ function tebexcheckout_refund($params)
             "request_transaction_id" => $transactionIdToRefund,
             "response" => $e->getResponseBody()
         ]);
-        $event = $event->withFrameworkVersion($whmcsVersion)->withPluginVersion("2.1.0")->withRuntimeVersion(phpversion());
+        $event = $event->withFrameworkVersion($whmcsVersion)->withPluginVersion(TEBEXCHECKOUT_VERSION)->withRuntimeVersion(phpversion());
         $event->send();
         return array(
             'status' => 'error'
@@ -441,6 +433,98 @@ function tebexcheckout_cancelSubscription($params)
 }
 
 /**
+ * Builds the Tebex basket items, and the sale applied to them, for an invoice.
+ *
+ * Items come from the invoice's line items so subscriptions renew at their recurring price, but the customer must be
+ * charged exactly the invoice's balance due. They differ whenever WHMCS adds tax to the invoice (tax is not a line item),
+ * credit or a partial payment has already been applied, or a first term costs more or less than the recurring price.
+ * A shortfall is charged as a one-time item and any excess is taken off with the sale.
+ *
+ * @param int   $invoiceId
+ * @param float $amountDue           The invoice's balance due, as WHMCS passes it to the gateway.
+ * @param mixed $allowSubscriptions
+ *
+ * @return array [\TebexCheckout\Model\CheckoutItem[], \TebexCheckout\Model\Sale|null]
+ */
+function _tebexcheckout_buildCheckoutItems($invoiceId, float $amountDue, $allowSubscriptions): array
+{
+    $invoice = localAPI("GetInvoice", ["invoiceid" => $invoiceId]);
+
+    $checkoutItems = [];
+    $salePrice = 0;
+    foreach ($invoice["items"]["item"] as $item) {
+        // Look up and add items by type to the basket
+        if ($item["type"] == "Hosting") {
+            $hosting = Capsule::table("tblhosting")->where("id", $item["relid"])->first();
+            $checkoutItems = _addHostingCheckoutItem($item, $hosting, $checkoutItems, $allowSubscriptions);
+        } else if ($item["type"] == "Addon") {
+            $addon = Capsule::table("tblhostingaddons")->where("id", $item["relid"])->first();
+            $checkoutItems = _addAddonCheckoutItem($item, $addon, $checkoutItems, $allowSubscriptions);
+        } else { // all other line items are considered ad hoc and billed directly as a single payment
+            $price = floatval($item["amount"]);
+            $checkoutPackage = Checkout\PackageBuilder::new()
+                ->name($item["description"])
+                ->price($price)
+                ->custom([
+                    "relid" => $item["relid"],
+                    "type" => "lineitem", // lets the recurring-payment webhook skip it
+                ])
+                ->oneTime()
+                ->qty(1)->build();
+
+            // if the price of the line item is negative, we count it towards a sale applied to the basket
+            if ($price < 0) {
+                $salePrice += abs($price);
+                // set price to 0 to propagate the package through, but the sale will apply the discount
+                $checkoutPackage->setPrice(0);
+            }
+
+            $checkoutItem = new CheckoutItem([
+                'package' => $checkoutPackage
+            ]);
+            array_push($checkoutItems, $checkoutItem);
+        }
+    }
+
+    // make the basket total match the balance due
+    $basketTotal = -$salePrice;
+    foreach ($checkoutItems as $checkoutItem) {
+        $package = $checkoutItem->getPackage();
+        $basketTotal += floatval($package->getPrice()) * max(1, intval($package->getQty()));
+    }
+    $difference = round($amountDue - $basketTotal, 2);
+
+    if ($difference > 0) {
+        $invoiceTax = round(floatval($invoice["tax"] ?? 0) + floatval($invoice["tax2"] ?? 0), 2);
+        $isTax = abs($difference - $invoiceTax) < 0.005;
+        $checkoutItems[] = new CheckoutItem([
+            'package' => Checkout\PackageBuilder::new()
+                ->name($isTax ? "Tax" : "Invoice #" . $invoiceId . " adjustment")
+                ->price($difference)
+                ->custom([
+                    "relid" => 0,
+                    "type" => "lineitem",
+                ])
+                ->oneTime()
+                ->qty(1)->build(),
+        ]);
+    } else if ($difference < 0) {
+        $salePrice += abs($difference);
+    }
+
+    $sale = null;
+    if ($salePrice > 0) {
+        $sale = new Sale([
+            "name" => "Discounts and credit",
+            "discount_type" => "amount",
+            "amount" => round($salePrice, 2),
+        ]);
+    }
+
+    return [$checkoutItems, $sale];
+}
+
+/**
  * @param $invoiceItem      \WHMCS\InvoiceItem
  * @param $hostingObject    \WHMCS\Hosting
  * @param $checkoutItems    \TebexCheckout\CheckoutItem[]
@@ -448,7 +532,7 @@ function tebexcheckout_cancelSubscription($params)
  * @return \TebexCheckout\CheckoutItem[]
  */
 function _addHostingCheckoutItem($invoiceItem, $hostingObject, $checkoutItems, $allowSubscriptions) {
-    if ($hostingObject->setupfee > 0.00) {
+    if (($hostingObject->setupfee ?? 0) > 0.00) { // not every row carries a setup fee; one left out here is charged by the invoice reconciliation
         // when we have a setup fee, split into one package for the single fee and the other for the recurring portion
         $oneTimeSetupFeePackage = new Package([
             "name" => "One Time Setup Fee - " . $invoiceItem["description"],
@@ -481,10 +565,10 @@ function _addHostingCheckoutItem($invoiceItem, $hostingObject, $checkoutItems, $
     } else if ($hostingObject->billingcycle == "Annually") {
         $expiry_period = "year";
         $expiry_length = 1;
-    } else if ($hostingObject->billingcycle == "Bienially") {
+    } else if ($hostingObject->billingcycle == "Biennially") {
         $expiry_period = "year";
         $expiry_length = 2;
-    } else if ($hostingObject->billingcylce == "Trienially") {
+    } else if ($hostingObject->billingcycle == "Triennially") {
         $expiry_period = "year";
         $expiry_length = 3;
     }
@@ -546,10 +630,10 @@ function _addAddonCheckoutItem($invoiceItem, $addonObject, $checkoutItems, $allo
     } else if ($addonObject->billingcycle == "Annually") {
         $expiry_period = "year";
         $expiry_length = 1;
-    } else if ($addonObject->billingcycle == "Bienially") {
+    } else if ($addonObject->billingcycle == "Biennially") {
         $expiry_period = "year";
         $expiry_length = 2;
-    } else if ($addonObject->billingcylce == "Trienially") {
+    } else if ($addonObject->billingcycle == "Triennially") {
         $expiry_period = "year";
         $expiry_length = 3;
     }

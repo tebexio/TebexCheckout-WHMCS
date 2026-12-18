@@ -15,9 +15,13 @@ require_once __DIR__ . '/../../../init.php';
 require_once __DIR__ . '/../../../includes/gatewayfunctions.php';
 require_once __DIR__ . '/../../../includes/invoicefunctions.php';
 
+use Tebex\Plugin\PluginEvent;
 use Tebex\Webhook\Webhook;
-use TebexCheckout\Model\PaymentSubject;
 use WHMCS\Database\Capsule;
+use const Tebex\Webhook\PAYMENT_COMPLETED;
+use const Tebex\Webhook\RECURRING_PAYMENT_ENDED;
+use const Tebex\Webhook\RECURRING_PAYMENT_STARTED;
+use const Tebex\Webhook\VALIDATION_WEBHOOK;
 
 // Detect module name from filename.
 $gatewayModuleName = basename(__FILE__, '.php');
@@ -30,47 +34,66 @@ if (!$gatewayParams['type']) {
     die("Module Not Activated");
 }
 
+// The webhook type constants are defined alongside the Webhooks class, so make sure it is loaded.
+class_exists(\Tebex\Webhooks::class);
+
 /**
  * Validate callback authenticity.
  *
- * Most payment gateways provide a method of verifying that a callback
- * originated from them. In the case of our example here, this is achieved by
- * way of a shared secret which is used to build and compare a hash.
+ * Every request must carry an X-Signature header that matches the raw request body and the webhook secret, so that
+ * only Tebex can report payments. When "Verify Webhook IP" is enabled the request must also come from a Tebex address.
+ * Anything else is rejected with 403 before the body is used.
  */
-use Tebex\Webhooks;
-use Tebex\Plugin\PluginEvent;
-use const Tebex\Webhook\PAYMENT_COMPLETED;
-use const Tebex\Webhook\RECURRING_PAYMENT_ENDED;
-use const Tebex\Webhook\RECURRING_PAYMENT_STARTED;
-
-$incomingSignature = $_SERVER['HTTP_X_SIGNATURE'];
 $json = file_get_contents('php://input');
-Webhooks::setSecretKey($gatewayParams['webhookSecretKey']);
-$debug = true;
-if (!Webhooks::validateWebhookSignature($incomingSignature, $json) && !$debug) {
-    $transactionStatus = 'Hash Verification Failure';
-    $success = false;
-    echo "Hash Verification Failure - Check Webhook Secret Key ";
-    
-    $event = new PluginEvent($gatewayParams['accountId'], "WARNING", "Hash verification failure");
+$incomingSignature = $_SERVER['HTTP_X_SIGNATURE'] ?? '';
+$remoteAddr = $_SERVER['REMOTE_ADDR'] ?? '';
+
+$rejection = null;
+if (!_tebexcheckout_isValidWebhookSignature($json, $incomingSignature, (string) $gatewayParams['webhookSecretKey'])) {
+    $rejection = "Hash Verification Failure - Check Webhook Secret Key";
+} else if (!empty($gatewayParams['verifyWebhookIp']) && !_tebexcheckout_isTebexWebhookIp($remoteAddr)) {
+    $rejection = "IP Verification Failure - " . $remoteAddr . " is not a Tebex webhook address";
+}
+
+if ($rejection !== null) {
+    http_response_code(403);
+    echo $rejection;
+
+    logTransaction($gatewayParams['name'], [
+        "remoteAddr" => $remoteAddr,
+        "incomingSignature" => $incomingSignature,
+        "incomingJson" => $json,
+    ], "Rejected: " . $rejection);
+
+    $event = new PluginEvent($gatewayParams['accountID'], "WARNING", $rejection);
     $event = $event->withMetadata([
+        "remoteAddr" => $remoteAddr,
         "incomingSignature" => $incomingSignature,
         "incomingJson" => $json,
     ]);
-    
-    $event = $event->withFrameworkVersion("Not Available")->withPluginVersion("2.1.0")->withRuntimeVersion(phpversion());
+    $event = $event->withFrameworkVersion("Not Available")->withPluginVersion(TEBEXCHECKOUT_VERSION)->withRuntimeVersion(phpversion());
     $event->send();
 
-    return $success;
+    exit;
+}
+
+try {
+    $webhook = Webhook::fromJson($json);
+} catch (\Throwable $e) {
+    http_response_code(400);
+    echo json_encode([
+        "success" => false,
+        "message" => "Invalid webhook: " . $e->getMessage()
+    ]);
+    exit;
 }
 
 // Validation webhook wants us to return the ID in a json format to confirm the endpoint works
-$webhook = Webhook::fromJson($json);
-if ($webhook->isType(\Tebex\Webhook\VALIDATION_WEBHOOK)) {
+if ($webhook->isType(VALIDATION_WEBHOOK)) {
     echo json_encode(["id" => $webhook->getId()]);
 
-    $event = new PluginEvent($gatewayParams['accountId'], "INFO", "Validation success");
-    $event = $event->withFrameworkVersion("Not Available")->withPluginVersion("2.0.0")->withRuntimeVersion(phpversion());
+    $event = new PluginEvent($gatewayParams['accountID'], "INFO", "Validation success");
+    $event = $event->withFrameworkVersion("Not Available")->withPluginVersion(TEBEXCHECKOUT_VERSION)->withRuntimeVersion(phpversion());
     $event->send();
     return;
 }
@@ -95,13 +118,13 @@ if ($webhook->isTypeOfRecurringPayment()) {
     switch ($webhook->getType()) {
         case RECURRING_PAYMENT_STARTED:
             $subject = $webhook->getSubject();
-            $lastPayment = new PaymentSubject($subject->getLastPayment());
+            $lastPayment = $subject->getLastPayment();
 
             // identify the internal WHMCS product associated with the subscription and apply our subscription id
             $products = $lastPayment->getProducts();
             foreach ($products as $paidProduct) {
-                $recurringProductType = $paidProduct["custom"]["type"]; // hosting, addon, etc. included when we built the initial basket for the invoice
-                $recurringProductRelid = $paidProduct["custom"]["relid"];
+                $recurringProductType = $paidProduct["custom"]["type"] ?? null; // hosting, addon, etc. included when we built the initial basket for the invoice
+                $recurringProductRelid = $paidProduct["custom"]["relid"] ?? null;
 
                 if ($recurringProductType == "hosting") {
                     Capsule::table('tblhosting')->where('id', '=', intval($recurringProductRelid))->update([
@@ -115,44 +138,46 @@ if ($webhook->isTypeOfRecurringPayment()) {
                     //NOOP support for lineitems included with subscription items
                 } else { // unrecognized product type is being sent with a subscription payment, should be a hosting or a addon.
                     logModuleCall("Tebex Checkout", "unrecognized product type for subscription. supported products are 'hosting', 'addon', and 'lineitem'.", $webhook, $subject, $subject, "", "");
+                    http_response_code(400);
                     echo json_encode([
                         "success" => false,
                         "message" => "unrecognized product type for subscription '" . $recurringProductType . "' supported products are 'hosting', 'addon', and 'lineitem'"
                     ]);
-                    http_response_code(400);
 
-                    $event = new PluginEvent($gatewayParams['accountId'], "ERROR", "unrecognized product type for subscription: " . $recurringProductType);
-                    $event = $event->withFrameworkVersion("Not Available")->withPluginVersion("2.0.0")->withRuntimeVersion(phpversion());
+                    $event = new PluginEvent($gatewayParams['accountID'], "ERROR", "unrecognized product type for subscription: " . $recurringProductType);
+                    $event = $event->withFrameworkVersion("Not Available")->withPluginVersion(TEBEXCHECKOUT_VERSION)->withRuntimeVersion(phpversion());
                     $event->send();
                     return;
                 }
             }
-
-            $paymentType = $lastPayment->getProducts();
-            $paymentRelid = $lastPayment->getProducts()[0]["custom"]["relid"];
             break;
         case RECURRING_PAYMENT_ENDED:
             //TODO
             break;
         default:
+            http_response_code(400);
             echo json_encode([
                 "success" => false,
                 "message" => "Unsupported recurring webhook type: " . $webhook->getType()
             ]);
-            http_response_code(400);
     }
 }
 
 else if ($webhook->isType(PAYMENT_COMPLETED)) {
     // Handle payment notification webhooks, we need to update the paid invoice to have a status of Paid.
     $paymentSubject = $webhook->getSubject();
+    $custom = $paymentSubject->getCustom();
+    if (is_string($custom)) {
+        $custom = json_decode($custom, true);
+    }
+    $custom = is_array($custom) ? $custom : [];
 
-    $invoiceId = $paymentSubject->getCustom()["invoiceId"];
+    $invoiceId = $custom["invoiceId"] ?? null;
     $transactionId = $paymentSubject->getTransactionId();
 
-    $paymentFee = $paymentSubject->getFees()["gateway"]["amount"];
-    $taxAmount = $paymentSubject->getFees()["tax"]["amount"];
-    $paymentAmount = $paymentSubject->getPricePaid()["amount"] - $taxAmount;
+    // Tebex's gateway fee comes out of the merchant's payout rather than being added to the customer's price, so it is
+    // recorded as the transaction fee and never taken off the amount applied to the invoice.
+    $paymentFee = floatval($paymentSubject->getFees()["gateway"]["amount"] ?? 0);
     $transactionStatus = $paymentSubject->getStatus()["description"] == "Complete" ? 'Success' : 'Failure';
 
     /**
@@ -182,34 +207,67 @@ else if ($webhook->isType(PAYMENT_COMPLETED)) {
      */
     checkCbTransID($transactionId);
 
+    /**
+     * Work out how much of the invoice this payment covers.
+     *
+     * Baskets created by 2.1.3 and later charge exactly the invoice's balance due and carry that amount in their custom
+     * data, so that is what was paid regardless of how Tebex reports tax and fees. Older baskets don't carry it: for
+     * those, apply what the customer paid, capped at the invoice's balance.
+     */
+    if (isset($custom["amount"])) {
+        $paymentAmount = round(floatval($custom["amount"]), 2);
+
+        // A basket built to pay this amount should never be priced below it. If it was, e.g. after a discount applied at
+        // checkout, leave the invoice for the merchant to review instead of marking it paid.
+        $price = $paymentSubject->getPrice();
+        $sameCurrency = isset($custom["currency"], $price["currency"]) && strcasecmp($custom["currency"], $price["currency"]) === 0;
+        if ($sameCurrency && round(floatval($price["amount"]), 2) < $paymentAmount) {
+            logTransaction($gatewayParams['name'], $json, "Underpaid: not applied to invoice " . $invoiceId . ", review manually");
+            http_response_code(400);
+            echo json_encode([
+                "success" => false,
+                "message" => "Payment amount is less than invoice amount"
+            ]);
+            return;
+        }
+    } else {
+        $invoice = localAPI("GetInvoice", ["invoiceid" => $invoiceId]);
+        $paymentAmount = round(min(floatval($invoice["balance"]), floatval($paymentSubject->getPricePaid()["amount"])), 2);
+    }
+
     if ($transactionStatus == "Success") {
-        /**
-         * Add Invoice Payment.
-         *
-         * Applies a payment transaction entry to the given invoice ID.
-         *
-         * @param int $invoiceId         Invoice ID
-         * @param string $transactionId  Transaction ID
-         * @param float $paymentAmount   Amount paid (defaults to full balance)
-         * @param float $paymentFee      Payment fee (optional)
-         * @param string $gatewayModule  Gateway module name
-         */
-        addInvoicePayment(
-            $invoiceId,
-            $transactionId,
-            $paymentAmount,
-            $paymentFee,
-            $gatewayModuleName
-        );
+        if ($paymentAmount > 0) {
+            /**
+             * Add Invoice Payment.
+             *
+             * Applies a payment transaction entry to the given invoice ID.
+             *
+             * @param int $invoiceId         Invoice ID
+             * @param string $transactionId  Transaction ID
+             * @param float $paymentAmount   Amount paid (defaults to full balance)
+             * @param float $paymentFee      Payment fee (optional)
+             * @param string $gatewayModule  Gateway module name
+             */
+            addInvoicePayment(
+                $invoiceId,
+                $transactionId,
+                $paymentAmount,
+                $paymentFee,
+                $gatewayModuleName
+            );
+        } else {
+            // an empty amount would default to the invoice's full balance, so never pass one on
+            logTransaction($gatewayParams['name'], $json, "No amount to apply to invoice " . $invoiceId);
+        }
     }
 
     http_response_code(200);
 }
 
 else { // Handle unrecognized webhooks
+    http_response_code(400);
     echo json_encode([
         "success" => false,
         "message" => "Unsupported webhook type: " . $webhook->getType()
     ]);
-    http_response_code(400);
 }

@@ -35,6 +35,8 @@ Installation and Setup
    - Use the following endpoint: `https://[your WHMCS server address]/modules/gateways/callback/tebexcheckout.php`
 5. Enabled Tebex Checkout as a payment gateway in WHMCS
 6. Add your store’s API keys and webhook secret keys to Tebex Checkout’s configuration
+   - The webhook secret is required: webhooks without a valid signature are rejected.
+   - Optionally tick **Verify Webhook IP** to also reject webhooks that don't come from a Tebex IP address. Leave it off if WHMCS is behind Cloudflare or another proxy, unless the proxy passes the visitor's IP to PHP as `REMOTE_ADDR`.
 
 Once your API keys are set, you are ready to accept payments!
 

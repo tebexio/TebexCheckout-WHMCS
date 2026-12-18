@@ -76,6 +76,9 @@ namespace Tebex\Plugin {
             ]);
             curl_setopt($ch, CURLINFO_HEADER_OUT, true);
             curl_setopt($ch, CURLOPT_POST, true);
+            // reporting runs inside checkout and webhook requests, so never let it hold them up for long
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 10);
 
             $eventData = [
                 [
@@ -88,7 +91,7 @@ namespace Tebex\Plugin {
                     "event_message" => $this->eventMessage,
                     "trace" => $this->trace,
                     "server_id" => $this->serverId,
-                    "server_ip" => $_SERVER['SERVER_ADDR'],
+                    "server_ip" => $_SERVER['SERVER_ADDR'] ?? "",
                     "store_url" => $this->storeUrl,
                     "metadata" => json_encode($this->metadata),
                 ],
@@ -101,9 +104,11 @@ namespace Tebex\Plugin {
             $httpStatusCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 
             if (curl_errno($ch)) {
+                // a failed report is logged and dropped: it must never break the request that triggered it
+                $curlError = curl_error($ch);
                 curl_close($ch);
-                logModuleCall("Tebex Checkout", "failed to send error event", $requestInfo, curl_error($ch), curl_error($ch), "", "");
-                throw new Exception('Request Error: ' . curl_error($ch));
+                logModuleCall("Tebex Checkout", "failed to send error event", $requestInfo, $curlError, $curlError, "", "");
+                return;
             }
 
             curl_close($ch);
