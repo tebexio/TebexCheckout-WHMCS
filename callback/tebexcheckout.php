@@ -137,7 +137,7 @@ if ($webhook->isTypeOfRecurringPayment()) {
                 } else if ($recurringProductType == "lineitem") {
                     //NOOP support for lineitems included with subscription items
                 } else { // unrecognized product type is being sent with a subscription payment, should be a hosting or a addon.
-                    logModuleCall("Tebex Checkout", "unrecognized product type for subscription. supported products are 'hosting', 'addon', and 'lineitem'.", $webhook, $subject, $subject, "", "");
+                    logModuleCall("Tebex Checkout", "unrecognized product type for subscription. supported products are 'hosting', 'addon', and 'lineitem'.", $webhook, $subject, $subject, []);
                     http_response_code(400);
                     echo json_encode([
                         "success" => false,

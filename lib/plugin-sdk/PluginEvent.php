@@ -107,7 +107,7 @@ namespace Tebex\Plugin {
                 // a failed report is logged and dropped: it must never break the request that triggered it
                 $curlError = curl_error($ch);
                 curl_close($ch);
-                logModuleCall("Tebex Checkout", "failed to send error event", $requestInfo, $curlError, $curlError, "", "");
+                logModuleCall("Tebex Checkout", "failed to send error event", $requestInfo, $curlError, $curlError, []);
                 return;
             }
 
@@ -116,9 +116,9 @@ namespace Tebex\Plugin {
 
             // Show error in the module log if a problem occurred
             if ($httpStatusCode >= 400) {
-                logModuleCall("Tebex Checkout", "failed to send error event: status code " . $httpStatusCode, $requestInfo, $response, $responseData, "", "");
+                logModuleCall("Tebex Checkout", "failed to send error event: status code " . $httpStatusCode, $requestInfo, $response, $responseData, []);
             } else { // successful response
-                logModuleCall("Tebex Checkout", "successfully submitted event", $requestInfo, $responseData, $responseData, "", "");
+                logModuleCall("Tebex Checkout", "successfully submitted event", $requestInfo, $responseData, $responseData, []);
             }
         }
     }

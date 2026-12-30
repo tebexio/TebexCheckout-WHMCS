@@ -34,7 +34,7 @@ use TebexCheckout\Model\Package;
 use TebexCheckout\Model\Sale;
 use WHMCS\Database\Capsule;
 
-const TEBEXCHECKOUT_VERSION = "2.1.3";
+const TEBEXCHECKOUT_VERSION = "2.1.4";
 
 // Addresses Tebex sends webhooks from, checked unless "Verify Webhook IP" is set to Off.
 const TEBEXCHECKOUT_WEBHOOK_IPS = ["18.209.80.3", "54.87.231.232"];
