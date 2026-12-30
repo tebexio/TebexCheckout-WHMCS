@@ -60,8 +60,8 @@ class BasketBuilder
         $basketCreateData['return_url'] = $this->_returnUrl;
         $basketCreateData['complete_url'] = $this->_completeUrl;
         $basketCreateData['country'] = $this->_country;
-        $basketCreateData['first_name'] = $this->_country;
-        $basketCreateData['last_name'] = $this->_country;
+        $basketCreateData['first_name'] = $this->_firstname;
+        $basketCreateData['last_name'] = $this->_lastname;
         $basketCreateData['custom'] = $this->_custom;
 
         // Pass to OpenAPI SDK
